@@ -8,6 +8,7 @@ from .github_store import safe_path
 from .evolution import advance, digest, validate_feedback, feedback_summary
 from .retrieval import cards, seal_card
 from .checkpoints import collect_managed
+from .observed import load_observed
 from .sources import collect_sources, secret
 from .transport import request_json
 
@@ -102,11 +103,14 @@ def run(store, now=None, code_revision="unknown", http=request_json, collection_
                        for source in config["sources"] if source.get("enabled")}
     snapshots, source_status, checkpoint_state = collect_managed(config["sources"], now, checkpoint_state,
                                                                  prior_snapshots, http)
+    observed, observed_status, observed_paths = load_observed(store, now, {s["id"] for s in config["sources"]})
+    snapshots.update(observed)
+    source_status += observed_status
     statuses = export_status + source_status
     failed = any(s["status"] in {"collection_failed", "backoff"} for s in statuses)
     report = build_report(events, settlements, now, connected=config["event_collection_enabled"])
     report.update({"sources": statuses, "input_revision": store.head, "code_revision": code_revision})
-    report["collection_status"] = "partial" if failed else "complete" if any(s["status"] in {"collected", "cached"} for s in statuses) else "no_external_sources"
+    report["collection_status"] = "partial" if failed else "complete" if any(s["status"] in {"collected", "cached"} for s in statuses) else "observed_import" if any(s["status"] == "observed_import" for s in observed_status) else "observed_import_stale" if observed else "no_external_sources"
     if failed:
         report["alerts"].append({"code": "source_collection_failed", "severity": "data_quality"})
     previous_evolution = store.read("state/evolution.json")
@@ -144,7 +148,7 @@ def run(store, now=None, code_revision="unknown", http=request_json, collection_
     for partition in partitions.values():
         require(len(partition) <= 2000, "daily_partition_limit")
     files.update(partitions)
-    files.update({"external/" + key + ".json": snapshot for key, snapshot in snapshots.items()})
+    files.update({"external/" + key + ".json": snapshot for key, snapshot in snapshots.items() if key not in observed})
     documents = files["knowledge/contexts.json"]
     documents.append({"id": "evolution", "title": "Evolução melhorias prioridades hipóteses ações feedback lacunas",
                       "generated_at": now.isoformat(), "status": "proposals_only",
@@ -160,10 +164,16 @@ def run(store, now=None, code_revision="unknown", http=request_json, collection_
                            "youtube_public": "YouTube redes sociais audiência inscritos views sinais públicos"}[snapshot["kind"]],
                           "generated_at": snapshot["collected_at"],
                           "status": "stale_after_failure" if source_state in {"collection_failed", "backoff"} else snapshot["coverage"],
-                          "source": {"path": "external/" + key + ".json", "pointers": ["/rows", "/coverage", "/limits"]},
+                          "source": {"path": observed_paths.get(key, "external/" + key + ".json"),
+                                     "pointers": ["/rows", "/coverage", "/limits"]
+                                     + (["/period"] if "period" in snapshot else [])
+                                     + (["/timezone"] if "timezone" in snapshot else [])
+                                     + (["/provenance", "/collection_mode"] if key in observed else [])},
                           "evidence": {"rows": snapshot["rows"][:20], "coverage": snapshot["coverage"],
                                        "limits": snapshot["limits"], "period": snapshot.get("period"),
-                                       "timezone": snapshot.get("timezone"), "context_rows_truncated": len(snapshot["rows"]) > 20}})
+                                       "timezone": snapshot.get("timezone"), "context_rows_truncated": len(snapshot["rows"]) > 20,
+                                       **({"collection_mode": "observed_import", "automatic_refresh": False,
+                                           "provenance": snapshot["provenance"]} if key in observed else {})}})
     files["knowledge/contexts.json"] = [seal_card(doc) for doc in documents]
     files["state/manifest.json"] = {"schema_version": 1, "event_files": sorted(partitions),
                                      "settlement_file": "state/settlements.json", "generated_at": now.isoformat(),
@@ -173,3 +183,4 @@ def run(store, now=None, code_revision="unknown", http=request_json, collection_
                                     "scope": "active_ledger_only", "generated_at": now.isoformat()}
     store.write(files)
     return {"status": "partial" if failed else "saved", "business_status": report["status"]}
+

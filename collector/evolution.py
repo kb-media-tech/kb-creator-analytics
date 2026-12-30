@@ -14,7 +14,7 @@ def advance(previous, report, snapshots, evidence_digest, collection_id, now):
     require(previous.get("schema_version") == 1, "invalid_evolution_state")
     if previous.get("collection_id") == collection_id:
         return deepcopy(previous)
-    available = {source["id"] for source in report.get("sources", []) if source["status"] in {"collected", "cached"}}
+    available = {source["id"] for source in report.get("sources", []) if source["status"] in {"collected", "cached", "observed_import"}}
     collected = {snapshot["kind"] for key, snapshot in snapshots.items() if snapshot["rows"] and key in available}
     current = report["current"]
     fronts = {
@@ -83,3 +83,4 @@ def feedback_summary(events):
     return {"schema_version": 1, "events": events, "claims_independently_verified": False,
             "needs_recheck": sorted({row["front"] for row in events if row["outcome"] in {"regression", "not_useful"}}),
             "limit": "Linked reports are feedback, not independent verification or causal proof."}
+
